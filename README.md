@@ -1,6 +1,6 @@
 # `Battery Monitor`
 
-_**Version** 12.1_
+_**Version** 13.0_
 
 A Python script for **Windows** that monitors and controls the laptop's battery percentage, optionally with a smart plug; preventing it from getting too low or too high, thus helping to extend battery life. It works as an icon in the system tray.
 
@@ -12,8 +12,9 @@ A Python script for **Windows** that monitors and controls the laptop's battery 
 ##### Windows 7+
 ##### **[pynput](https://pynput.readthedocs.io)**
 ##### **[simplesystray](https://github.com/actorpus/systrayv2)**
+##### **[tplink-cloud-api](https://github.com/piekstra/tplink-cloud-api)**
 ```console
-pip install pynput simplesystray
+pip install pynput simplesystray tplink-cloud-api
 ```
 
 ### Usage

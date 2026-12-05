@@ -1,12 +1,16 @@
 import subprocess
+import base64
+import ssl
 from os import path, system, startfile
 from re import match, search, sub, IGNORECASE
-from sys import argv
+from sys import argv, exit
 from ctypes import windll
 from time import time
 import uuid
-from configparser import ConfigParser
+from configparser import ConfigParser, DuplicateOptionError, DuplicateSectionError, Error as ConfigError
 from urllib.request import urlopen, Request
+from urllib.error import HTTPError
+from threading import Lock
 from concurrent.futures import ThreadPoolExecutor
 from webbrowser import open as openlink
 import json
@@ -14,6 +18,10 @@ import winreg
 from winsound import PlaySound, SND_FILENAME
 from time import sleep as sl
 from simplesystray import SysTrayIcon
+from tplinkcloud.client import TPLinkApi
+from tplinkcloud.certs import get_ca_cert_path
+from tplinkcloud.exceptions import TPLinkCloudError
+from tplinkcloud.signing import TAPO_ACCESS_KEY, TAPO_SECRET_KEY, get_signing_headers
 import keyboard
 
 # Startup info for subprocesses
@@ -26,6 +34,16 @@ paused = False
 kasa_token = ""
 kasa_device_ids = []
 kasa_error_codes = []
+kasa_lock = Lock() # Requests are performed in parallel, but only one of them renews the session
+
+# Tapo cloud session (used for Tapo protocol devices, e.g. P100)
+tapo_token = ""
+tapo_app_server = ""
+tapo_term_id = str(uuid.uuid4())
+tapo_ssl_context = ssl.create_default_context(cafile=get_ca_cert_path()) # TP-Link's servers use their own CA
+tapo_lock = Lock() # Devices are switched in parallel, but only one of them logs in
+tapo_login_time = 0
+
 def start():
     if hibernation.strip().lower() == "true":
         keyboard.listen_keybaord(hibernate)
@@ -82,6 +100,103 @@ def kasa_get_device_ids():
         "method": "getDeviceList"
     })
 
+# Renews the Kasa session if the given expired token is still the current one and returns the current token.
+# When several requests find the token expired at the same time, only the first one logs in and the rest reuse its token
+def kasa_renew_token(expired_token):
+    with kasa_lock:
+        if kasa_token == expired_token:
+            kasa_login()
+        return kasa_token
+
+# Logs in to the Tapo cloud and gets the URL of its app server.
+# Tapo protocol devices (e.g. P100) appear as offline in the Kasa cloud, so they are switched through this server
+def tapo_login():
+    global tapo_token
+    global tapo_app_server
+
+    try:
+        api = TPLinkApi(cloud_type="tapo", term_id=tapo_term_id)
+        tapo_token = api.login(kasa_email, kasa_password).get("token") or ""
+        response = api._request_post_v2(api.host, "/api/v2/common/getAppServiceUrl", {
+            "serviceIds": ["nbu.iot-app-server.app-v2"]
+        }, tapo_token)
+        tapo_app_server = response.result["serviceUrls"]["nbu.iot-app-server.app-v2"]
+    except Exception as error:
+        tapo_token = ""
+        if isinstance(error, TPLinkCloudError): # Not shown for connection errors
+            error_code = error.error_code or -8
+            if not error_code in kasa_error_codes:
+                kasa_error_codes.append(error_code)
+                windll.user32.MessageBoxTimeoutW(0, f"Tapo login failed: { error }", "Tapo error - BatteryMonitor", 0x10, 0, 30000)
+
+# Returns the Tapo session token, logging in if there is none or if it is the given expired token.
+# When several devices need a session at the same time, only the first one logs in and the rest reuse its token
+def tapo_get_token(expired_token = None):
+    global tapo_login_time
+
+    with tapo_lock:
+        needs_login = not tapo_token or tapo_token == expired_token
+        if needs_login and time() - tapo_login_time > 5: # Avoids repeating a failed login for each device
+            tapo_login_time = time()
+            tapo_login()
+        return tapo_token
+
+# Performs a signed request to the Tapo app server and returns the response data
+def tapo_request(method, url_path, body = None, query = ""):
+    body_json = json.dumps(body) if body is not None else ""
+    headers = {
+        "Authorization": f"ut|{tapo_token}",
+        "app-cid": f"app:TP-Link_Tapo_Android:{tapo_term_id}",
+        "x-app-name": "TP-Link_Tapo_Android",
+        "x-app-version": "3.20.753",
+        "User-Agent": "TP-Link_Tapo_Android/3.20.753(Pixel/;Android 14)",
+        **get_signing_headers(body_json, url_path, TAPO_ACCESS_KEY, TAPO_SECRET_KEY)
+    }
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+
+    request = Request(
+        tapo_app_server + url_path + query,
+        data=body_json.encode("utf-8") if body is not None else None,
+        headers=headers,
+        method=method
+    )
+    with urlopen(request, timeout = 10, context = tapo_ssl_context) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+# Returns the shadow of a Tapo device (its desired and reported states, and their version), None if not found
+def tapo_get_shadow(device_id):
+    shadows = tapo_request("GET", "/v1/things/shadows", query = f"?thingNames={device_id}")["shadows"]
+    return shadows[0] if shadows else None
+
+# Turns a Tapo device on/off. Returns True if the cloud accepted the change
+# (the charger state is validated afterwards by plug(), as with the Kasa devices)
+def tapo_set_power(device_id, on, retry = True):
+    token = tapo_get_token()
+    if not token:
+        return False
+
+    try:
+        shadow = tapo_get_shadow(device_id)
+        version = shadow["version"] if shadow else 0
+
+        # Updating the desired state, the new version must be greater than the current one
+        tapo_request("PATCH", f"/v1/things/{device_id}/shadows", {
+            "version": version + 1,
+            "state": { "desired": { "on": on } }
+        })
+    except HTTPError as error:
+        # 401/403: expired token, 400: the version changed in the meantime
+        if not retry or error.code not in (400, 401, 403):
+            return False
+        if error.code != 400:
+            tapo_get_token(token) # Renewed only once, even if several devices fail at the same time
+        return tapo_set_power(device_id, on, False)
+    except:
+        return False
+
+    return True
+
 # Set plug state
 def plug(on, shuting_down = False):
     sleepTime = 5000
@@ -94,43 +209,56 @@ def plug(on, shuting_down = False):
     # Performing POST requests for each device
     if kasa_token and len(kasa_device_ids):
         state = "1" if on else "0"
+
+        # Kasa devices: passthrough request through the Kasa cloud
         requests = [(f"https://wap.tplinkcloud.com/?token={kasa_token}", {
                 "method": "passthrough",
                 "params": {
-                    "deviceId": device_id,
+                    "deviceId": device[0],
                     "requestData": "{\"system\":{\"set_relay_state\":{\"state\":" + state + "}}}"
                 }
-            }) for device_id in kasa_device_ids]
+            }) for device in kasa_device_ids if not device[1]]
 
+        # Tapo devices: switched through the Tapo cloud
+        tapo_device_ids = [device[0] for device in kasa_device_ids if device[1]]
+
+        # All the devices (Kasa and Tapo) are switched at the same time, waiting for all of them to finish before validating
         responses = []
+        tapo_results = []
         with ThreadPoolExecutor(max_workers=len(kasa_device_ids)) as executor:
             futures = [
                 executor.submit(post, url, body) for url, body in requests
             ]
+            tapo_futures = [
+                executor.submit(tapo_set_power, device_id, on) for device_id in tapo_device_ids
+            ]
             responses = [ future.result() for future in futures ]
+            tapo_results = [ future.result() for future in tapo_futures ]
 
         if not watch:
             return
 
-        for response in responses:
-            if response:
-                if response[0] == 200 and response[1]["error_code"] == 0:
-                    kasa_error_codes.clear()
+        # If at least one device was switched, waits and checks whether the charger state changed
+        switched = any(tapo_results) or any(
+            response and response[0] == 200 and response[1]["error_code"] == 0 for response in responses
+        )
 
-                    if "result" in response[1]:
-                        if "token" in response[1]["result"]:
-                            return
+        if switched:
+            kasa_error_codes.clear()
+            if not shuting_down:
+                sleep(sleepTime)
+            sleepTime = 0
 
-                    if not shuting_down:
-                        sleep(sleepTime)
-                    else:
-                        sl(.5)
-                    sleepTime = 0
-                    charger_plugged = charger_is_plugged()                
-                    if on and charger_plugged or not on and not charger_plugged:
-                        return
-
+            # When shutting down there is no time to wait, so the charger is checked several times
+            # during a few seconds instead (Windows takes about 1 second to detect the change)
+            deadline = time() + (3 if shuting_down else 0)
+            while True:
+                charger_plugged = charger_is_plugged()
+                if on and charger_plugged or not on and not charger_plugged:
+                    return
+                if time() >= deadline:
                     break
+                sl(.3)
 
     if on:
         PlaySound(scr_path + r'\assets\sounds\low.wav', SND_FILENAME)
@@ -141,7 +269,7 @@ def plug(on, shuting_down = False):
         sleep(sleepTime)
 
 # Performs a POST request and returns the response data as a tuple
-def post(url, body):
+def post(url, body, retry = True):
     global kasa_token
     global kasa_device_ids
 
@@ -158,7 +286,14 @@ def post(url, body):
             if error_code != 0:
                 msg = body_data["msg"]
                 if kasa_email and kasa_password and "token expired" in msg.lower():
-                    return kasa_login()
+                    # Renewing the session and resending the same request once with the new token
+                    expired_token = search(r"token=([^&]+)", url)
+                    if retry and expired_token:
+                        expired_token = expired_token.group(1)
+                        new_token = kasa_renew_token(expired_token)
+                        if new_token and new_token != expired_token:
+                            return post(url.replace(expired_token, new_token), body, False)
+                    return None
                 elif error_code != -20571 and not error_code in kasa_error_codes:
                     kasa_error_codes.append(error_code)
                     if error_code != -20601:
@@ -181,8 +316,18 @@ def post(url, body):
 
                         current_device_name = globals()[current_device_var_name].strip().lower()
                         for d in result["deviceList"]:
-                            if d["alias"].lower() == current_device_name:
-                                device_ids.append(d["deviceId"])
+                            # Tapo protocol devices (e.g. P100, deviceType "SMART.TAPOPLUG") are switched through the Tapo cloud
+                            is_tapo = d.get("deviceType", "").upper().startswith("SMART.")
+
+                            # Some devices (e.g. the Tapo ones) have their alias in base64, so both the raw and the decoded alias are compared
+                            aliases = [d["alias"]]
+                            try:
+                                aliases.append(base64.b64decode(d["alias"], validate=True).decode("utf-8"))
+                            except:
+                                None
+
+                            if current_device_name in (alias.lower() for alias in aliases):
+                                device_ids.append([d["deviceId"], is_tapo])
                                 break
                         index += 1
 
@@ -212,7 +357,21 @@ scr_path = sub(r'\\[^\\]*$', '', path.realpath(__file__))
 
 # Getting config as variables from the "config.ini" file
 config = ConfigParser()
-config.read(scr_path + r'\config.ini')
+try:
+    config.read(scr_path + r'\config.ini')
+except DuplicateOptionError as error:
+    message = f'"{ error.option }" is repeated in the [{ error.section }] section of config.ini (line { error.lineno }).\n\nEach option can only appear once.'
+    if error.option.lower().startswith("kasa_device_"):
+        message += " To add another device, use the next number (kasa_device_2, kasa_device_3, ...)."
+    windll.user32.MessageBoxW(0, message, "Config error - BatteryMonitor", 0x10)
+    exit(1)
+except DuplicateSectionError as error:
+    windll.user32.MessageBoxW(0, f'The [{ error.section }] section is repeated in config.ini (line { error.lineno }).\n\nEach section can only appear once.', "Config error - BatteryMonitor", 0x10)
+    exit(1)
+except ConfigError as error:
+    error_text = str(error).replace("\\\\", "\\") # The file path comes with escaped backslashes
+    windll.user32.MessageBoxW(0, f"config.ini could not be read:\n\n{ error_text }", "Config error - BatteryMonitor", 0x10)
+    exit(1)
 min_percent = int(config['BATTERY_RANGE']['min_percent'])
 max_percent = int(config['BATTERY_RANGE']['max_percent'])
 locals().update(config['PING_DOMAIN'])  
