@@ -23,6 +23,7 @@ from tplinkcloud.certs import get_ca_cert_path
 from tplinkcloud.exceptions import TPLinkCloudError
 from tplinkcloud.signing import TAPO_ACCESS_KEY, TAPO_SECRET_KEY, get_signing_headers
 import keyboard
+import ipc
 
 # Startup info for subprocesses
 startupinfo = subprocess.STARTUPINFO()
@@ -434,6 +435,7 @@ def parse_boolean_argument(arg, fallback):
 caller = None
 init_state = None
 watch = True
+ipc_command = {}
 argument_regex = r'--([^=\"]+)=\"?([^\"]+)'
 for i, arg in enumerate(argv):
     if i == 0:
@@ -449,12 +451,36 @@ for i, arg in enumerate(argv):
                 print("Invalid argument value", f'"{arg_value}"')
         elif arg_type == "state":
             init_state = parse_boolean_argument(arg_value, init_state)
+            ipc_command["state"] = init_state
+            if "action" not in ipc_command:
+                ipc_command["action"] = "plug"
+        elif arg_type == "action":
+            ipc_command["action"] = arg_value.lower()
         elif arg_type == "watch":
             watch = parse_boolean_argument(arg_value, watch)
         else:
             print("Invalid argument type", f'"{arg_type}"')
     else:
         print("Invalid argument", f'"{arg}"')
+
+# Si no estamos en modo watch y hay un comando, intentar enviarlo a una instancia existente
+if not watch and ipc_command:
+    if ipc.send_command(ipc_command):
+        print(f"Comando enviado a instancia existente: {ipc_command}")
+        exit(0)
+    else:
+        print("No hay instancia existente escuchando. Ejecutando localmente.")
+
+# Maneja comandos recibidos desde otra instancia mediante IPC
+def handle_ipc_command(command):
+    action = command.get("action")
+
+    if action == "plug" and "state" in command:
+        plug(command["state"], not watch)
+    elif action == "shutdown":
+        shutdown()
+    elif action == "hibernate":
+        hibernate()
 
 # Toggles the paused state
 def toggle_pause():
@@ -486,11 +512,23 @@ def get_menu_options():
         )
 
 # Setting initial state
-if init_state != None:
+if init_state is not None:
     plug(init_state, not watch)
 
 # Starting the battery monitor
 if watch:
+    # Login y escaneo de dispositivos antes de iniciar el monitor
+    if kasa_email and kasa_password:
+        kasa_login()
+        if kasa_token:
+            kasa_get_device_ids()
+            # Solo hacer login de Tapo si hay dispositivos Tapo
+            if any(device[1] for device in kasa_device_ids):
+                tapo_login()
+
+    # Iniciar servidor IPC para recibir comandos de otras instancias
+    ipc.start_ipc_server(handle_ipc_command)
+
     sysTrayIcon = SysTrayIcon(scr_path + r'\assets\icons\plug.ico', 'Battery Monitor', menu_options = get_menu_options(), on_quit = on_closing, default_menu_index = 0)
     sysTrayIcon.start()
     start()
