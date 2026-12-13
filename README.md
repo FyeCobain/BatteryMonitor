@@ -1,6 +1,6 @@
 # `Battery Monitor`
 
-_**Version** 14.0_
+_**Version** 14.1_
 
 A Python script for **Windows** that monitors and controls the laptop's battery percentage, optionally with a smart plug; preventing it from getting too low or too high, thus helping to extend battery life. It works as an icon in the system tray.
 
@@ -33,12 +33,19 @@ pip install pynput simplesystray tplink-cloud-api
 
 > The script will play a sound when the battery needs to be connected or disconnected.
 
-- You can open the script and pass pass it the desired initial device state so the script will turn on / off the device upon startup.
+- You can open the script and pass it the desired initial device state so the script will turn on / off the device upon startup.
 Also you can pass the "watch" argument with a value of False, so the script will terminate immediately after starting.
+If BatteryMonitor is already running, the command is sent to that instance.
 
 ```
 # on, 1, True, Yes / off, 0, False, no
 batterymonitor.pyw --state=on --watch=False
+```
+
+- You can tell a running BatteryMonitor to shut down or hibernate the computer with the "action" argument. It requires "watch" to be False.
+```
+# shutdown / hibernate
+batterymonitor.pyw --action=hibernate --watch=False
 ```
 
 - You can open the script and pass it the path to a file. Closing the script will launch that file.

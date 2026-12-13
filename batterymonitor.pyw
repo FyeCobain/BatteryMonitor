@@ -463,15 +463,15 @@ for i, arg in enumerate(argv):
     else:
         print("Invalid argument", f'"{arg}"')
 
-# Si no estamos en modo watch y hay un comando, intentar enviarlo a una instancia existente
+# If not in watch mode and there is a command, tries to send it to a running instance
 if not watch and ipc_command:
     if ipc.send_command(ipc_command):
-        print(f"Comando enviado a instancia existente: {ipc_command}")
+        print(f"Command sent to the running instance: {ipc_command}")
         exit(0)
     else:
-        print("No hay instancia existente escuchando. Ejecutando localmente.")
+        print("No running instance is listening. Running locally.")
 
-# Maneja comandos recibidos desde otra instancia mediante IPC
+# Handles the commands received from another instance through IPC
 def handle_ipc_command(command):
     action = command.get("action")
 
@@ -517,16 +517,16 @@ if init_state is not None:
 
 # Starting the battery monitor
 if watch:
-    # Login y escaneo de dispositivos antes de iniciar el monitor
+    # Logging in and looking for the devices before starting the monitor
     if kasa_email and kasa_password:
         kasa_login()
         if kasa_token:
             kasa_get_device_ids()
-            # Solo hacer login de Tapo si hay dispositivos Tapo
+            # Logging in to Tapo only if there are Tapo devices
             if any(device[1] for device in kasa_device_ids):
                 tapo_login()
 
-    # Iniciar servidor IPC para recibir comandos de otras instancias
+    # Starting the IPC server to receive commands from other instances
     ipc.start_ipc_server(handle_ipc_command)
 
     sysTrayIcon = SysTrayIcon(scr_path + r'\assets\icons\plug.ico', 'Battery Monitor', menu_options = get_menu_options(), on_quit = on_closing, default_menu_index = 0)
